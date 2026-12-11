@@ -37,13 +37,14 @@ surface-level changes.
 
 ## Deploy target
 
-Live Pi at `realo@192.168.2.10` (or `raspi5.local`), password `REDACTED`. The Pi
+Live Pi at `realo@192.168.2.10` (or `raspi5.local`). Log in with your SSH
+key; no password is kept in this repo, and none may be added. The Pi
 runs a copy of `kiosk.sh` in `~/` — the repo is on the dev machine.
 
 Deploy flow:
 ```bash
-sshpass -p 'REDACTED' scp -o StrictHostKeyChecking=no kiosk.sh realo@192.168.2.10:/home/realo/kiosk.sh
-sshpass -p 'REDACTED' ssh  -o StrictHostKeyChecking=no realo@192.168.2.10 'sudo systemctl restart kiosk.service'
+scp kiosk.sh realo@192.168.2.10:/home/realo/kiosk.sh
+ssh realo@192.168.2.10 'sudo systemctl restart kiosk.service'
 ```
 
 For URL files (`*.url`), the running kiosk auto-detects edits to `~/kiosk.url`
