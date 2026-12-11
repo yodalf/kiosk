@@ -46,6 +46,15 @@ REMOVED_FILE="$(dirname "$0")/kiosk.url.removed"
 GONE_PATTERNS='recording is not available|video is unavailable|video unavailable|private video|has been removed|has been terminated|no longer available|does not exist'
 NOT_GONE_PATTERNS='not a bot|sign in to confirm|too many requests|HTTP Error 429|try again later|isn.t available|timed out|unable to download|will begin|offline'
 PENDING_DEAD=()   # "url<TAB>reason" of failed loads waiting for the next success
+# Highlights-only handling. Some "live" streams replay recordings under a
+# HIGHLIGHTS banner; the highlight monitor skips them. A stream skipped that
+# way gets one strike per day at most, a showing that runs its full time
+# without the banner forgives them, and at HIGHLIGHT_DAYS strikes the URL is
+# retired like a dead one. Streams that are live by day and replay at night
+# therefore stay in the list.
+HIGHLIGHT_DAYS=3
+HIGHLIGHT_STRIKE_PATTERN="HIGHLIGHT"
+HL_STATE_FILE="$(dirname "$0")/kiosk.url.highlights"   # id <TAB> strikes <TAB> last strike day
 OK_MARKED=""
 
 # In-memory shuffle state
@@ -137,14 +146,15 @@ note_failed_load() {
 }
 
 # Move a URL out of the list for good.
-retire_url() {
-	local url=$1 reason=$2 id title new=() i pos=$SHUFFLE_POS
+retire_url() {  # retire_url <url> <reason> [what it was, for the log]
+	local url=$1 reason=$2 what=${3:-dead URL after ${DEAD_DAYS} days} id title new=() i pos=$SHUFFLE_POS
 	id=$(url_id "$url")
 	title=$(state_field "$id" 4)
 	printf '%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$(echo "$url" | tr -d ' ')" "$reason" "${title:-title never seen}" >> "$REMOVED_FILE"
 	grep -vF -- "$id" "$URL_FILE" > "$URL_FILE.tmp" && cat "$URL_FILE.tmp" > "$URL_FILE"
 	rm -f "$URL_FILE.tmp"
 	[ -f "$STATE_FILE" ] && awk -F'\t' -v id="$id" '$1!=id' "$STATE_FILE" > "$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
+	hl_put "$id" 0 ""
 	# Drop it from the running shuffle too, so the list change causes no switch.
 	for i in "${!SHUFFLE[@]}"; do
 		if [[ "${SHUFFLE[$i]}" == *"$id"* ]]; then
@@ -155,7 +165,50 @@ retire_url() {
 	done
 	SHUFFLE=("${new[@]}")
 	SHUFFLE_POS=$pos
-	log_message "RETIRED dead URL after ${DEAD_DAYS} days: $url ($reason) -> $(basename "$REMOVED_FILE")"
+	log_message "RETIRED ${what}: $url ($reason) -> $(basename "$REMOVED_FILE")"
+}
+
+# ─── Highlights-only bookkeeping ───────────────────────────────────────────
+
+hl_field() {  # hl_field <id> <column number>
+	[ -f "$HL_STATE_FILE" ] && awk -F'\t' -v id="$1" -v n="$2" '$1==id{print $n}' "$HL_STATE_FILE"
+}
+
+hl_put() {  # hl_put <id> <strikes> <day>; 0 strikes drops the line
+	[ -f "$HL_STATE_FILE" ] || [ "$2" -gt 0 ] || return 0
+	{
+		[ -f "$HL_STATE_FILE" ] && awk -F'\t' -v id="$1" '$1!=id' "$HL_STATE_FILE"
+		[ "$2" -gt 0 ] && printf '%s\t%s\t%s\n' "$1" "$2" "$3"
+	} > "$HL_STATE_FILE.tmp"
+	mv "$HL_STATE_FILE.tmp" "$HL_STATE_FILE"
+}
+
+# Called when the monitor skipped the current stream for a highlights banner.
+note_highlight() {
+	local url=$1 matched=$2 id day strikes
+	id=$(url_id "$url")
+	[ -n "$id" ] || return
+	day=$(date +%F)
+	[ "$(hl_field "$id" 3)" = "$day" ] && return
+	strikes=$(( $(hl_field "$id" 2 | grep -E '^[0-9]+$' || echo 0) + 1 ))
+	# Never empty the list.
+	if [ "$strikes" -ge "$HIGHLIGHT_DAYS" ] && [ "$(read_urls | wc -l)" -gt 1 ]; then
+		retire_url "$url" "only highlights on ${HIGHLIGHT_DAYS} days (\"$matched\" on screen)" "highlights-only URL after ${HIGHLIGHT_DAYS} days"
+	else
+		hl_put "$id" "$strikes" "$day"
+		log_message "Highlights strike ${strikes}/${HIGHLIGHT_DAYS}: $url"
+	fi
+}
+
+# Called when a stream ran its full time without being skipped.
+note_clean_showing() {
+	local id strikes
+	id=$(url_id "$1")
+	[ -n "$id" ] || return
+	strikes=$(hl_field "$id" 2)
+	[ "${strikes:-0}" -gt 0 ] || return
+	hl_put "$id" 0 ""
+	log_message "Highlights check: $1 showed live for a full turn, ${strikes} strike(s) forgiven"
 }
 
 # Called once per stream when it is seen playing.
@@ -298,6 +351,8 @@ highlight_monitor() {
 		now=$(date +%s)
 		age=$((now - started_at))
 
+		local shot_path
+		shot_path=$(mpv_get_string path)
 		rm -f "$HIGHLIGHT_SCREENSHOT"
 		mpv_command '{"command": ["screenshot-to-file", "'"$HIGHLIGHT_SCREENSHOT"'", "video"]}' > /dev/null
 		sleep 1
@@ -310,7 +365,9 @@ highlight_monitor() {
 		matched=$(echo "$ocr" | grep -oiE "$SKIP_PATTERNS" | head -1)
 		log_message "OCR attempt=$attempt age=${age}s matched=${matched:-none}"
 		if [ -n "$matched" ]; then
-			touch "$HIGHLIGHT_DETECTED_FLAG"
+			# What was read, and on which stream (the main loop checks both).
+			printf '%s\t%s\n' "$matched" "$shot_path" > "$HIGHLIGHT_DETECTED_FLAG.tmp" \
+				&& mv "$HIGHLIGHT_DETECTED_FLAG.tmp" "$HIGHLIGHT_DETECTED_FLAG"
 		fi
 	done
 }
@@ -403,8 +460,16 @@ while true; do
 
 	# Highlight detected -> switch immediately
 	if [ -f "$HIGHLIGHT_DETECTED_FLAG" ]; then
+		IFS=$'\t' read -r HL_MATCHED HL_PATH < "$HIGHLIGHT_DETECTED_FLAG"
 		rm -f "$HIGHLIGHT_DETECTED_FLAG"
-		rotate_to_next "HIGHLIGHT detected"
+		HL_ID=$(url_id "$CURRENT_URL")
+		if [[ -n "$HL_ID" && -n "$HL_PATH" && "$HL_PATH" != *"$HL_ID"* ]]; then
+			# The screenshot was of the stream before this one: nothing to skip.
+			log_message "Highlight flag was for the previous stream, ignored"
+		else
+			echo "$HL_MATCHED" | grep -qiE "$HIGHLIGHT_STRIKE_PATTERN" && note_highlight "$CURRENT_URL" "$HL_MATCHED"
+			rotate_to_next "HIGHLIGHT detected"
+		fi
 	fi
 
 	# Stuck playback: rotate if time-pos hasn't advanced for STUCK_THRESHOLD checks.
@@ -428,6 +493,7 @@ while true; do
 
 	# Timer-based rotation (only if multiple URLs)
 	if [ ${#SHUFFLE[@]} -gt 1 ] && [ "$ELAPSED" -ge "$ROTATION_INTERVAL" ]; then
+		note_clean_showing "$CURRENT_URL"
 		rotate_to_next "Timer rotation"
 	fi
 

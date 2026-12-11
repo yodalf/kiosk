@@ -53,7 +53,11 @@ The kiosk plays video only (no audio).
 video is gone (not merely offline, and not a bot challenge), and the next URL
 then plays, it gets one strike — at most one per day. After 3 strikes it is
 moved from `~/kiosk.url` to `~/kiosk.url.removed`, with the date, the reason
-and the last title seen. A URL that plays again is forgiven. To bring one
+and the last title seen. A URL that plays again is forgiven.
+
+The same goes for streams that only replay recordings under a "HIGHLIGHTS"
+banner: one strike a day when the kiosk skips them for it, forgiven by one
+full showing without the banner, retired after 3 strikes. To bring a URL
 back, copy its line from `kiosk.url.removed` into `kiosk.url`.
 
 To switch between bundled playlists (`nature.url`, `world.url`, …):

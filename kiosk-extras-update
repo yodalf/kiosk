@@ -226,11 +226,12 @@ update_pihole() {
 
 # ─── Stream list (report only; kiosk.sh retires dead URLs itself) ──────────
 report_streams() {
-	local n suspects retired
+	local n suspects hl retired
 	n=$(grep -v '^[[:space:]]*$' "$URL_FILE" | grep -vc '^#')
 	suspects=$(awk -F'\t' '$2>0{printf "%s (%s/3, last %s); ", $1, $2, $3}' "$KIOSK_HOME/kiosk.url.state" 2>/dev/null)
+	hl=$(awk -F'\t' '$2>0{printf "%s (%s/3, last %s); ", $1, $2, $3}' "$KIOSK_HOME/kiosk.url.highlights" 2>/dev/null)
 	retired=$(awk -F'\t' -v since="$(date -d '-14 days' +%F)" '$1>=since{printf "%s %s [%s]; ", substr($1,1,10), $2, $4}' "$KIOSK_HOME/kiosk.url.removed" 2>/dev/null)
-	say "streams: $n in the list; dead-URL strikes: ${suspects:-none}; retired in the last 14 days: ${retired:-none}"
+	say "streams: $n in the list; dead-URL strikes: ${suspects:-none}; highlights-only strikes: ${hl:-none}; retired in the last 14 days: ${retired:-none}"
 }
 
 update_ytdlp

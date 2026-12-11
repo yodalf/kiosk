@@ -88,7 +88,7 @@ A few notes on this chain:
 | `norandrprobe.c` | Source of the `LD_PRELOAD` shim given to mpv (see 6, platform notes). |
 | `kiosk-extras-update` | Root tool that keeps `yt-dlp`, `deno` and (if present) Pi-hole current; see 7. |
 | `*.url` | Playlists. `kiosk.url` is the active one (often a symlink to another). |
-| `~/kiosk.url.state`, `~/kiosk.url.removed` | Written by `kiosk.sh` on the Pi, not in the repo: dead-URL strike counts, and the URLs it retired. |
+| `~/kiosk.url.state`, `~/kiosk.url.highlights`, `~/kiosk.url.removed` | Written by `kiosk.sh` on the Pi, not in the repo: dead-URL and highlights-only strike counts, and the URLs it retired. |
 
 ## 4. `kiosk.sh` runtime
 
@@ -166,7 +166,7 @@ The loop ticks every `CHECK_INTERVAL=2` seconds and checks, in order:
 1. **Is `mpv` still running?** If not, exit so systemd restarts us.
 2. **Is `mpv` idle?** (URL failed to load.) If yes: count the failure, ask why
    (dead-URL check, 4.7), back off if this is the `FAIL_THRESHOLD`-th failure
-   in a row (4.8), then `rotate_to_next` and wait 5 s before the next tick.
+   in a row (4.9), then `rotate_to_next` and wait 5 s before the next tick.
 3. **Did the rotation interval change** (first line of the URL file) **or the
    URL list itself?** The list is compared as sorted sets (via the
    `playlist_changed` helper) so any edit — add, remove, replace — is detected.
@@ -246,7 +246,24 @@ time. The script removes them by itself, carefully:
 `note_playing` only acts when mpv's `path` contains the ID of the URL this
 script loaded, because `kiosk-extras-update` may load a stream too.
 
-### 4.8 Back-off
+### 4.8 Highlights-only retirement
+
+Some "live" streams replay recordings under a HIGHLIGHTS banner, some of
+them only at the camera's night. The highlight monitor (4.4) writes what it
+read and mpv's `path` at the time of the screenshot into its flag file. The
+main loop ignores a flag whose path is not the current URL (the screenshot
+was of the stream before a rotation); otherwise it skips the stream, and
+when the text matches `HIGHLIGHT_STRIKE_PATTERN` (not for "offline" or
+"connectivity" messages) `note_highlight` gives the URL a strike, one a day
+at most, in `kiosk.url.highlights` (`id <TAB> strikes <TAB> last strike
+day`). A showing that reaches its timer rotation without being skipped
+forgives all strikes (`note_clean_showing`), so a stream that is live by day
+and replays at night stays. At `HIGHLIGHT_DAYS=3` strikes the URL is retired
+through the same `retire_url` as a dead one, with the reason "only
+highlights on 3 days". The last URL of a list is never retired this way.
+A replay with no banner on screen cannot be detected.
+
+### 4.9 Back-off
 
 YouTube sometimes answers an IP address with "Sign in to confirm you're not a
 bot" for half an hour or so; then nothing loads. After `FAIL_THRESHOLD=5`
@@ -276,6 +293,8 @@ Everything configurable lives at the top of `kiosk.sh` as shell variables:
 | `BACKOFF_START` / `BACKOFF_MAX` | 120 s / 900 s | First and longest back-off pause |
 | `YTDL_FORMAT` | 1080p H.264 video only | Format rule handed to mpv/yt-dlp |
 | `DEAD_DAYS` | 3 | Daily strikes before a dead URL is retired |
+| `HIGHLIGHT_DAYS` / `HIGHLIGHT_STRIKE_PATTERN` | 3 / `HIGHLIGHT` | Daily strikes before a highlights-only URL is retired; which on-screen text counts |
+| `HL_STATE_FILE` | `kiosk.url.highlights` next to the script | Highlights-only strike counts |
 | `GONE_PATTERNS` / `NOT_GONE_PATTERNS` | regexes | Which yt-dlp errors mean "gone for good" and which never do |
 | `STATE_FILE` / `REMOVED_FILE` | `kiosk.url.state` / `kiosk.url.removed` next to the script | Strike counts; retired URLs |
 
