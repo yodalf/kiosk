@@ -22,6 +22,9 @@ by systemd so it starts on boot and restarts on failure.
 - An optional OCR pass ("highlight monitor") periodically screenshots the video
   and skips to the next URL if a skip pattern (e.g. `HIGHLIGHT` or
   `Stream currently offline`) appears on screen.
+- URLs are resolved by `yt-dlp` (called by `mpv`). When nothing loads the
+  script **backs off** instead of hammering YouTube, and URLs that are gone
+  for good are **retired** from the playlist after three days.
 
 ## 2. Boot flow
 
@@ -82,7 +85,10 @@ A few notes on this chain:
 | `wifi-watchdog.sh` + `.service` + `.timer` | Link watchdog: bounces Wi-Fi, then reboots, when the wireless link stays broken. |
 | `restart-kiosk.sh` | Convenience wrapper for `systemctl restart kiosk.service`. |
 | `99-vc4.conf` | Xorg config for Raspberry Pi 5's dual-DRM GPU. |
+| `norandrprobe.c` | Source of the `LD_PRELOAD` shim given to mpv (see 6, platform notes). |
+| `kiosk-extras-update` | Root tool that keeps `yt-dlp`, `deno` and (if present) Pi-hole current; see 7. |
 | `*.url` | Playlists. `kiosk.url` is the active one (often a symlink to another). |
+| `~/kiosk.url.state`, `~/kiosk.url.removed` | Written by `kiosk.sh` on the Pi, not in the repo: dead-URL strike counts, and the URLs it retired. |
 
 ## 4. `kiosk.sh` runtime
 
@@ -117,6 +123,17 @@ The commands used are:
     Used to auto-skip broken URLs.
   - `time-pos` — playback position, used for stuck-playback detection.
   - `playback-time` — used by the highlight monitor to wait for playback.
+  - `path`, `media-title` — string properties read with `mpv_get_string`, used
+    by the dead-URL bookkeeping (is mpv playing what this script loaded, and
+    what is it called).
+
+mpv is started with `--no-audio` and
+`--ytdl-format="bestvideo[height<=1080][vcodec^=avc1]/best[height<=1080]/best"`
+(`YTDL_FORMAT`). Do not go back to plain `best`: current yt-dlp gets YouTube
+live streams as separate video and audio with no pre-merged format, so `best`
+matches nothing and every live stream fails to load. `idle-active` stays
+`false` while a stream is loading (about 7 s to the first frame on a Pi 5), so
+"idle" always means a load that really failed.
 - `screenshot-to-file` — grabs a frame for the highlight monitor's OCR pass.
 
 ### 4.2 Shuffle state
@@ -147,8 +164,9 @@ earlier versions.
 The loop ticks every `CHECK_INTERVAL=2` seconds and checks, in order:
 
 1. **Is `mpv` still running?** If not, exit so systemd restarts us.
-2. **Is `mpv` idle?** (URL failed to load.) If yes, `rotate_to_next` and wait 5s
-   before the next tick to avoid hammering a bad playlist.
+2. **Is `mpv` idle?** (URL failed to load.) If yes: count the failure, ask why
+   (dead-URL check, 4.7), back off if this is the `FAIL_THRESHOLD`-th failure
+   in a row (4.8), then `rotate_to_next` and wait 5 s before the next tick.
 3. **Did the rotation interval change** (first line of the URL file) **or the
    URL list itself?** The list is compared as sorted sets (via the
    `playlist_changed` helper) so any edit — add, remove, replace — is detected.
@@ -156,7 +174,9 @@ The loop ticks every `CHECK_INTERVAL=2` seconds and checks, in order:
 4. **Did the highlight monitor raise a flag?** If yes, clear the flag and
    `rotate_to_next`.
 5. **Is playback stuck?** If `time-pos` hasn't advanced for
-   `STUCK_THRESHOLD=8` consecutive checks (~16 s), `rotate_to_next`.
+   `STUCK_THRESHOLD=8` consecutive checks (~16 s), `rotate_to_next`. When it
+   does advance, the failure counter and back-off are reset and
+   `note_playing` runs once per stream (4.7).
 6. **Has `ELAPSED` reached the rotation interval?** If yes, `rotate_to_next`.
 7. Sleep `CHECK_INTERVAL`, increment `ELAPSED` (only if >1 URL).
 
@@ -199,6 +219,43 @@ child processes, removes the IPC socket and temporary flag files, and exits.
 This is important because systemd sends `SIGTERM` on restart, and a dangling
 mpv process would hold tty1.
 
+### 4.7 Dead-URL retirement
+
+Live broadcasts end and get a new video ID, so playlist entries die over
+time. The script removes them by itself, carefully:
+
+1. **Why did it fail?** After a failed load, `gone_reason` runs
+   `yt-dlp --simulate` on the URL and reads the error. Only errors matching
+   `GONE_PATTERNS` (recording not available, video unavailable, private,
+   removed, terminated…) make the URL a *suspect*. Errors matching
+   `NOT_GONE_PATTERNS` (bot challenge, HTTP 429, time-outs, "try again
+   later", "will begin", "offline") never do. A URL already struck today is
+   not asked about again.
+2. **Was YouTube working?** Suspects wait in `PENDING_DEAD` until the next
+   stream is seen playing (`note_playing`); only then do they get a strike.
+   Three failures in a row discard all suspects: that is a YouTube or network
+   problem, not a playlist problem.
+3. **Strikes.** At most one per day per URL, kept in `kiosk.url.state`
+   (`id <TAB> strikes <TAB> last strike day <TAB> title`). A URL that plays
+   again is reset to zero, and its title is cached each time it plays.
+4. **Retirement.** At `DEAD_DAYS=3` strikes `retire_url` appends a line to
+   `kiosk.url.removed` (date, URL, reason, last title seen), rewrites
+   `kiosk.url` without it, and drops it from the in-memory shuffle so the
+   playing stream is not interrupted by a "list changed" rotation.
+
+`note_playing` only acts when mpv's `path` contains the ID of the URL this
+script loaded, because `kiosk-extras-update` may load a stream too.
+
+### 4.8 Back-off
+
+YouTube sometimes answers an IP address with "Sign in to confirm you're not a
+bot" for half an hour or so; then nothing loads. After `FAIL_THRESHOLD=5`
+failed loads in a row, `backoff_wait` pauses `BACKOFF_START=120` s, doubling
+up to `BACKOFF_MAX=900` s, instead of asking for a new stream every 5 s
+(about 700 requests an hour, which does not help the case). The wait ends
+early when the URL list changes on disk, and everything resets as soon as a
+stream plays. The log says `Nothing loaded in N tries, backing off Ns`.
+
 ## 5. Configuration surface
 
 Everything configurable lives at the top of `kiosk.sh` as shell variables:
@@ -215,6 +272,12 @@ Everything configurable lives at the top of `kiosk.sh` as shell variables:
 | `SKIP_PATTERNS` | `HIGHLIGHT`, `Stream currently offline`, … | Regex fed to `grep -oiE` |
 | `CHECK_INTERVAL` | 2 s | Main loop tick |
 | `STUCK_THRESHOLD` | 8 checks (~16 s) | Frozen `time-pos` reads before rotating |
+| `FAIL_THRESHOLD` | 5 | Failed loads in a row before backing off |
+| `BACKOFF_START` / `BACKOFF_MAX` | 120 s / 900 s | First and longest back-off pause |
+| `YTDL_FORMAT` | 1080p H.264 video only | Format rule handed to mpv/yt-dlp |
+| `DEAD_DAYS` | 3 | Daily strikes before a dead URL is retired |
+| `GONE_PATTERNS` / `NOT_GONE_PATTERNS` | regexes | Which yt-dlp errors mean "gone for good" and which never do |
+| `STATE_FILE` / `REMOVED_FILE` | `kiosk.url.state` / `kiosk.url.removed` next to the script | Strike counts; retired URLs |
 
 The rotation interval itself is read from the first line of `URL_FILE` at
 runtime (e.g. `# 5` = 5 minutes) so it can change without restarting.
@@ -226,3 +289,45 @@ runtime (e.g. `# 5` = 5 minutes) so it can change without restarting.
 - `stat` is called with both BSD (`-f%z`) and GNU (`-c%s`) flags so the script
   is testable on macOS, though only Linux is a supported runtime.
 - Requires X11 (started via `startx` on vt1). Wayland is not supported.
+- `yt-dlp` must be the official build in `/usr/local/bin` together with `deno`
+  as its JavaScript runtime; the Debian package is far too old for YouTube.
+  `kiosk-setup.sh` installs both.
+- mpv is started with `LD_PRELOAD=/home/realo/norandrprobe.so` (path
+  hardcoded in `kiosk.sh`; built from `norandrprobe.c` by `kiosk-setup.sh`).
+  The Raspberry Pi Mesa build (24.2.8 rpt1 and later) calls
+  `xcb_randr_get_screen_resources` on every frame, which makes Xorg re-read the
+  display's EDID (~55 ms a frame) and write the modelines to `Xorg.0.log`
+  (~4 GB a day). The shim redirects that call to the `_current` variant.
+  `LIBGL_DRI3_DISABLE=1` is not an alternative: mpv crashes on vc4 with DRI2.
+  After a Mesa or mpv upgrade, check that `~/.local/share/xorg/Xorg.0.log`
+  does not grow while a stream plays.
+
+## 7. `kiosk-extras-update`
+
+`apt` does not keep `yt-dlp` and `deno` current, and a new yt-dlp can change
+which formats exist (the reason for `YTDL_FORMAT` above). `sudo
+kiosk-extras-update` handles both, one tool at a time:
+
+1. Compare the installed version with the project's latest GitHub release.
+2. Download the new build to a temporary folder and verify the release
+   checksum.
+3. Test it **before** installing: it must resolve a random URL from
+   `kiosk.url` at 720p or more with the `YTDL_FORMAT` rule read from
+   `kiosk.sh`. The installed version is tried on the same URL first as a
+   control; if that fails too (bot challenge, dead URL) the run is
+   *inconclusive* and nothing changes. A new deno is handed to yt-dlp with
+   `--js-runtimes deno:PATH`.
+4. Install atomically, keeping the old binary as `<name>.prev`.
+5. Make the running player load the tested URL and watch `time-pos` advance
+   within 75 s. If it does not, `<name>.prev` goes back.
+
+If Pi-hole is installed on the same machine it is updated too (`pihole -up`)
+when `pihole -v` shows a newer version: DNS is tested before and after
+(resolving, blocking, DNSSEC), an already unhealthy resolver is not updated,
+and there is no revert because Pi-hole's updater offers none. The last line
+reports the playlist: size, current dead-URL strikes, recently retired URLs.
+
+`--check` reports without changing anything. Exit code 1 means a failed test,
+a revert or a download problem; the log is `/var/log/kiosk-extras-update.log`.
+Test hooks: `KEU_FORMAT=best` makes a new yt-dlp fail its stream test,
+`KEU_SIMULATE_PLAYER_FAIL=1` forces the revert.

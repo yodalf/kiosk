@@ -19,6 +19,15 @@ sudo reboot
 The setup installs dependencies, copies scripts to `$HOME`, enables the systemd
 service, and sets up autologin on tty1. It is safe to re-run.
 
+It also installs two things `apt` does not provide in a usable version: the
+official `yt-dlp` build and the `deno` JavaScript runtime it needs for YouTube,
+both in `/usr/local/bin`. Keep them current with:
+
+```bash
+sudo kiosk-extras-update            # download, test, install; reverts if the player fails
+sudo kiosk-extras-update --check    # report only
+```
+
 ## Configure
 
 Edit the playlist:
@@ -37,6 +46,15 @@ https://www.youtube.com/live/yyyyy
 ```
 
 Changes take effect within a few seconds — no restart needed.
+
+The kiosk plays video only (no audio).
+
+**Dead URLs retire themselves.** When a URL fails to load and YouTube says the
+video is gone (not merely offline, and not a bot challenge), and the next URL
+then plays, it gets one strike — at most one per day. After 3 strikes it is
+moved from `~/kiosk.url` to `~/kiosk.url.removed`, with the date, the reason
+and the last title seen. A URL that plays again is forgiven. To bring one
+back, copy its line from `kiosk.url.removed` into `kiosk.url`.
 
 To switch between bundled playlists (`nature.url`, `world.url`, …):
 
@@ -62,7 +80,13 @@ sudo journalctl -u kiosk.service -f     # system logs
 - **Won't start after boot** — `systemctl status kiosk.service` and
   `sudo journalctl -u kiosk.service -n 50`.
 - **Videos won't play** — check network, confirm `mpv` and `yt-dlp` are installed,
-  validate the URLs manually with `yt-dlp <url>`.
+  validate the URLs manually with `yt-dlp <url>`. If every URL fails with
+  "Sign in to confirm you're not a bot", YouTube is challenging your IP
+  address; it usually lifts within the hour. The kiosk backs off by itself
+  (`grep "backing off" /tmp/kiosk.log`) and resumes when a stream loads.
+- **Videos stopped after a yt-dlp update** — `sudo kiosk-extras-update` tests a
+  new build before installing it; if you updated by hand, the previous binary
+  is `/usr/local/bin/yt-dlp.prev`.
 - **Black screen / display issues** — inspect `~/.local/share/xorg/Xorg.0.log`
   for `EE` / `WW` lines.
 - **Pi drops off the network** — the Wi-Fi watchdog bounces the link after

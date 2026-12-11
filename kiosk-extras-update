@@ -1,0 +1,240 @@
+#!/bin/bash
+# kiosk-extras-update — keep the software on kiosk that apt does not cover
+# up to date: yt-dlp and deno (both in /usr/local/bin, used by the video
+# player) and Pi-hole (pihole -up; DNS tested before and after, no revert).
+#
+#   sudo kiosk-extras-update            check, download, test, apply, verify
+#   sudo kiosk-extras-update --check    report versions only, change nothing
+#
+# For each of yt-dlp and deno, when a newer release exists:
+#   1. download it to a temporary folder and verify the release checksum
+#   2. test the downloaded copy WITHOUT installing it: it must resolve a
+#      stream from ~/kiosk.url with the player's own format rule. The
+#      installed version is run on the same stream first as a control: when
+#      that fails too (YouTube challenge, dead URL) the test says nothing
+#      about the new version and nothing is changed ("inconclusive").
+#   3. install it, keeping the previous binary as <name>.prev
+#   4. make the player load the tested stream and watch it play; if it does
+#      not, put <name>.prev back ("reverted").
+#
+# Source: ~/Work/REALO_MACHINES/kiosk/ on chaos. Log: /var/log/kiosk-extras-update.log
+# Test hooks (environment): KEU_FORMAT=<rule> overrides the format rule;
+# KEU_SIMULATE_PLAYER_FAIL=1 makes step 4 fail.
+set -u
+BIN=/usr/local/bin
+KIOSK_HOME=/home/realo
+URL_FILE=$KIOSK_HOME/kiosk.url
+KIOSK_SH=$KIOSK_HOME/kiosk.sh
+MPV_SOCKET=/tmp/mpvsocket
+LOG=/var/log/kiosk-extras-update.log
+MIN_HEIGHT=720
+CHECK_ONLY=0
+[ "${1:-}" = "--check" ] && CHECK_ONLY=1
+
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
+exec 9>/run/kiosk-extras-update.lock
+flock -n 9 || { echo "another run is in progress" >&2; exit 2; }
+
+TMP=$(mktemp -d /tmp/kiosk-extras.XXXXXX)
+trap 'rm -rf "$TMP"' EXIT
+RC=0
+
+say() { echo "$*"; echo "$(date '+%F %T') $*" >> "$LOG"; }
+
+latest() {  # latest release tag of a GitHub project, from the redirect
+	curl -fsSI -m 15 "https://github.com/$1/releases/latest" | tr -d '\r' \
+		| awk -F/ 'tolower($1) ~ /^location:/{print $NF}'
+}
+
+format_rule() {
+	if [ -n "${KEU_FORMAT:-}" ]; then echo "$KEU_FORMAT"; return; fi
+	sed -n 's/^YTDL_FORMAT="\(.*\)"$/\1/p' "$KIOSK_SH" | head -1
+}
+
+test_urls() { grep -v '^[[:space:]]*$' "$URL_FILE" | grep -v '^#' | tr -d ' ' | shuf -n 3; }
+
+# resolve <yt-dlp binary> <url> [extra yt-dlp args...] -> prints the height, rc 0 when >= MIN_HEIGHT
+resolve() {
+	local bin=$1 url=$2 h; shift 2
+	h=$(timeout 90 "$bin" "$@" --no-warnings --no-playlist --print '%(height)s' \
+		-f "$(format_rule)" -- "$url" 2>>"$TMP/resolve.err" | tail -1)
+	echo "${h:-none}"
+	[[ "$h" =~ ^[0-9]+$ ]] && [ "$h" -ge "$MIN_HEIGHT" ]
+}
+
+# stream_test <label> <candidate yt-dlp> [extra args for the candidate...]
+# rc 0 pass (TESTED_URL set), 1 fail, 2 inconclusive
+stream_test() {
+	local label=$1 cand=$2 url c n; shift 2
+	TESTED_URL=""
+	for url in $(test_urls); do
+		c=$(resolve "$BIN/yt-dlp" "$url") || { say "  $label: control failed on $url ($c), trying another"; continue; }
+		if n=$(resolve "$cand" "$url" "$@"); then
+			say "  $label: test passed on $url (installed ${c}p, new ${n}p)"
+			TESTED_URL=$url; return 0
+		fi
+		say "  $label: TEST FAILED on $url (installed ${c}p, new $n)"
+		tail -2 "$TMP/resolve.err" | cut -c1-200 | sed 's/^/    /' | tee -a "$LOG"
+		return 1
+	done
+	return 2
+}
+
+mpv_get() {
+	echo '{"command":["get_property","'"$1"'"]}' | socat - "$MPV_SOCKET" 2>/dev/null \
+		| grep -oE '"data":("[^"]*"|[a-zA-Z0-9.-]+)' | head -1 | cut -d: -f2- | tr -d '"'
+}
+
+# player_test <url>: have the running player load the stream and see it advance
+player_test() {
+	local url=$1 id prev="" tp i
+	[ "${KEU_SIMULATE_PLAYER_FAIL:-}" = 1 ] && { say "  player test: simulated failure"; return 1; }
+	[ -S "$MPV_SOCKET" ] || { say "  player test: player not running, skipped"; return 0; }
+	id=$(echo "$url" | grep -oE '[A-Za-z0-9_-]{11}' | tail -1)
+	echo "loadfile \"$url\" replace" | socat - "$MPV_SOCKET" >/dev/null 2>&1
+	for i in $(seq 1 25); do
+		sleep 3
+		tp=$(mpv_get time-pos)
+		if [[ "$tp" =~ ^[0-9] ]] && [[ "$prev" =~ ^[0-9] ]] && [ "$tp" != "$prev" ] \
+			&& [[ "$(mpv_get path)" == *"$id"* ]]; then
+			say "  player test: playing ($(mpv_get video-params/w)x$(mpv_get video-params/h))"
+			return 0
+		fi
+		prev=$tp
+	done
+	say "  player test: FAILED, stream did not start within 75 s"
+	return 1
+}
+
+# Replace a binary atomically (copy next to it, then rename), so the player
+# never starts a half-written file.
+put() {  # put <source> <destination>
+	install -m 755 -o root -g root "$1" "$2.tmp.$$" && mv -f "$2.tmp.$$" "$2"
+}
+install_new() {  # install_new <name> <new file>
+	cp -p "$BIN/$1" "$BIN/$1.prev" && put "$2" "$BIN/$1"
+}
+revert() { put "$BIN/$1.prev" "$BIN/$1" && say "  $1: REVERTED to $("$2")"; }
+
+# ─── yt-dlp ────────────────────────────────────────────────────────────────
+ytdlp_ver() { "$BIN/yt-dlp" --version 2>/dev/null; }
+update_ytdlp() {
+	local cur new cand=$TMP/yt-dlp sum
+	cur=$(ytdlp_ver); new=$(latest yt-dlp/yt-dlp)
+	[ -n "$new" ] || { say "yt-dlp: installed $cur, latest unknown (GitHub not reachable)"; RC=1; return; }
+	[ "$cur" = "$new" ] && { say "yt-dlp: $cur, current"; return; }
+	[ $CHECK_ONLY = 1 ] && { say "yt-dlp: installed $cur, PENDING $new"; return; }
+	say "yt-dlp: installed $cur, latest $new: downloading"
+	curl -fsSL -m 120 -o "$cand" "https://github.com/yt-dlp/yt-dlp/releases/download/$new/yt-dlp" \
+		&& curl -fsSL -m 30 -o "$TMP/sums" "https://github.com/yt-dlp/yt-dlp/releases/download/$new/SHA2-256SUMS" \
+		|| { say "  yt-dlp: download failed, nothing changed"; RC=1; return; }
+	sum=$(awk '$2=="yt-dlp"{print $1}' "$TMP/sums")
+	[ -n "$sum" ] && [ "$sum" = "$(sha256sum "$cand" | cut -d' ' -f1)" ] \
+		|| { say "  yt-dlp: CHECKSUM MISMATCH, nothing changed"; RC=1; return; }
+	chmod 755 "$cand"
+	[ "$("$cand" --version 2>/dev/null)" = "$new" ] || { say "  yt-dlp: downloaded copy does not run, nothing changed"; RC=1; return; }
+	stream_test yt-dlp "$cand"
+	case $? in
+		1) say "  yt-dlp: $new NOT installed, staying on $cur"; RC=1; return;;
+		2) say "  yt-dlp: inconclusive (YouTube did not answer the installed version either), staying on $cur for now"; return;;
+	esac
+	install_new yt-dlp "$cand" || { say "  yt-dlp: install failed"; RC=1; return; }
+	if player_test "$TESTED_URL"; then
+		say "  yt-dlp: UPDATED $cur -> $(ytdlp_ver) (previous kept as yt-dlp.prev)"
+	else
+		revert yt-dlp ytdlp_ver; RC=1
+	fi
+}
+
+# ─── deno ──────────────────────────────────────────────────────────────────
+deno_ver() { "$BIN/deno" --version 2>/dev/null | awk 'NR==1{print $2}'; }
+update_deno() {
+	local cur new tag cand=$TMP/deno/deno zip=deno-aarch64-unknown-linux-gnu.zip
+	cur=$(deno_ver); tag=$(latest denoland/deno); new=${tag#v}
+	[ -n "$new" ] || { say "deno: installed $cur, latest unknown (GitHub not reachable)"; RC=1; return; }
+	[ "$cur" = "$new" ] && { say "deno: $cur, current"; return; }
+	[ $CHECK_ONLY = 1 ] && { say "deno: installed $cur, PENDING $new"; return; }
+	say "deno: installed $cur, latest $new: downloading"
+	mkdir -p "$TMP/deno"
+	curl -fsSL -m 300 -o "$TMP/deno/$zip" "https://github.com/denoland/deno/releases/download/$tag/$zip" \
+		&& curl -fsSL -m 30 -o "$TMP/deno/$zip.sha256sum" "https://github.com/denoland/deno/releases/download/$tag/$zip.sha256sum" \
+		|| { say "  deno: download failed, nothing changed"; RC=1; return; }
+	[ "$(awk '{print $1}' "$TMP/deno/$zip.sha256sum")" = "$(sha256sum "$TMP/deno/$zip" | cut -d' ' -f1)" ] \
+		|| { say "  deno: CHECKSUM MISMATCH, nothing changed"; RC=1; return; }
+	unzip -q -o "$TMP/deno/$zip" -d "$TMP/deno" && chmod 755 "$cand"
+	[ "$("$cand" --version 2>/dev/null | awk 'NR==1{print $2}')" = "$new" ] \
+		&& [ "$("$cand" eval 'console.log(6*7)' 2>/dev/null)" = 42 ] \
+		|| { say "  deno: downloaded copy does not run, nothing changed"; RC=1; return; }
+	# yt-dlp must accept the new runtime and still resolve a stream with it
+	stream_test deno "$BIN/yt-dlp" --js-runtimes "deno:$cand"
+	case $? in
+		1) say "  deno: $new NOT installed, staying on $cur"; RC=1; return;;
+		2) say "  deno: inconclusive (YouTube did not answer the installed version either), staying on $cur for now"; return;;
+	esac
+	install_new deno "$cand" || { say "  deno: install failed"; RC=1; return; }
+	if [ "$(deno_ver)" = "$new" ] && player_test "$TESTED_URL"; then
+		say "  deno: UPDATED $cur -> $(deno_ver) (previous kept as deno.prev)"
+	else
+		revert deno deno_ver; RC=1
+	fi
+}
+
+# ─── Pi-hole ───────────────────────────────────────────────────────────────
+# Pi-hole's own updater (pihole -up) has no way back, so there is no revert
+# here: the DNS service is tested before (a resolver that is already unhealthy
+# is not updated) and after; a failure after the update is reported loudly.
+dns_test() {  # resolving, blocking and DNSSEC validation through Pi-hole
+	local a b c
+	systemctl is-active --quiet pihole-FTL || { DNS_WHY="pihole-FTL not active"; return 1; }
+	a=$(dig +short +time=4 +tries=2 @127.0.0.1 debian.org A | head -1)
+	b=$(dig +short +time=4 +tries=2 @127.0.0.1 doubleclick.net A | head -1)
+	c=$(dig +time=4 +tries=2 @127.0.0.1 sigfail.verteiltesysteme.net A | grep -o 'status: [A-Z]*')
+	[[ "$a" =~ ^[0-9]+\. ]] || { DNS_WHY="normal name does not resolve"; return 1; }
+	[ "$b" = "0.0.0.0" ] || { DNS_WHY="blocking not working (doubleclick.net -> ${b:-nothing})"; return 1; }
+	[ "$c" = "status: SERVFAIL" ] || { DNS_WHY="DNSSEC validation not working ($c)"; return 1; }
+	return 0
+}
+pihole_versions() { pihole -v 2>/dev/null | awk '{gsub(/[()]/,""); printf "%s %s%s", $1, $4, ($4==$6 ? "" : "->" $6); printf "; "}'; }
+update_pihole() {
+	command -v pihole >/dev/null || return
+	local out before i
+	out=$(pihole -v 2>/dev/null)
+	if echo "$out" | grep -qE "Latest: (N/A|ERROR|)\)" || [ -z "$out" ]; then
+		say "pihole: $(pihole_versions)latest unknown"; RC=1; return
+	fi
+	if ! echo "$out" | awk '{gsub(/[()]/,""); if ($4 != $6) bad=1} END{exit !bad}'; then
+		say "pihole: $(pihole_versions)current"; return
+	fi
+	before=$(pihole_versions)
+	[ $CHECK_ONLY = 1 ] && { say "pihole: PENDING $before"; return; }
+	dns_test || { say "pihole: PENDING $before but DNS is already unhealthy ($DNS_WHY): not updating"; RC=1; return; }
+	say "pihole: updating ($before); tailnet DNS drops for a few seconds; no revert possible"
+	if ! pihole -up >> "${LOG%.log}-pihole.log" 2>&1; then
+		say "  pihole: 'pihole -up' ended with an error, see ${LOG%.log}-pihole.log"; RC=1
+	fi
+	for i in 1 2 3 4 5 6; do sleep 5; dns_test && break; done
+	if dns_test; then
+		say "  pihole: UPDATED, now $(pihole_versions)DNS test passed (resolving, blocking, DNSSEC)"
+	else
+		say "  pihole: DNS TEST FAILED after the update ($DNS_WHY); restarting pihole-FTL"
+		systemctl restart pihole-FTL; sleep 10
+		if dns_test; then say "  pihole: DNS test passed after the restart, now $(pihole_versions)"
+		else say "  pihole: DNS STILL FAILING ($DNS_WHY). NEEDS ATTENTION: the tailnet resolver is down"; fi
+		RC=1
+	fi
+}
+
+# ─── Stream list (report only; kiosk.sh retires dead URLs itself) ──────────
+report_streams() {
+	local n suspects retired
+	n=$(grep -v '^[[:space:]]*$' "$URL_FILE" | grep -vc '^#')
+	suspects=$(awk -F'\t' '$2>0{printf "%s (%s/3, last %s); ", $1, $2, $3}' "$KIOSK_HOME/kiosk.url.state" 2>/dev/null)
+	retired=$(awk -F'\t' -v since="$(date -d '-14 days' +%F)" '$1>=since{printf "%s %s [%s]; ", substr($1,1,10), $2, $4}' "$KIOSK_HOME/kiosk.url.removed" 2>/dev/null)
+	say "streams: $n in the list; dead-URL strikes: ${suspects:-none}; retired in the last 14 days: ${retired:-none}"
+}
+
+update_ytdlp
+update_deno
+update_pihole
+report_streams
+exit $RC

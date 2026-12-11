@@ -23,6 +23,30 @@ URL_STARTED_FLAG="/tmp/kiosk_url_started"
 SKIP_PATTERNS="HIGHLIGHT|Stream\s+currently\s+offline|slight\s+connectivity\s+interruption"
 CHECK_INTERVAL=2
 STUCK_THRESHOLD=8  # consecutive frozen time-pos reads before rotating (~16s at CHECK_INTERVAL=2)
+# Back-off when nothing loads (e.g. YouTube answers "Sign in to confirm you're
+# not a bot" to every request): after FAIL_THRESHOLD loads in a row that left
+# mpv idle, pause before trying again, doubling the pause up to BACKOFF_MAX.
+# Without this the loop asked YouTube for a stream every 5 s, ~700 times an hour.
+FAIL_THRESHOLD=5
+BACKOFF_START=120
+BACKOFF_MAX=900
+# 1080p H.264 video only (no audio wanted). Current yt-dlp offers live streams
+# as separate video and audio; the pre-merged "best" no longer exists there, so
+# plain "best" fails. Falls back to a pre-merged stream if there is no split one.
+YTDL_FORMAT="bestvideo[height<=1080][vcodec^=avc1]/best[height<=1080]/best"
+
+# Dead-URL handling. A load that fails is asked "why" through yt-dlp. Only a
+# "gone" answer counts, and only when the next stream then plays (so YouTube
+# and the network were fine). One strike per day at most; a stream that plays
+# again is forgiven. After DEAD_DAYS strikes the URL is moved from kiosk.url
+# to kiosk.url.removed (date, URL, reason, last known title).
+DEAD_DAYS=3
+STATE_FILE="$(dirname "$0")/kiosk.url.state"      # id <TAB> strikes <TAB> last strike day <TAB> title
+REMOVED_FILE="$(dirname "$0")/kiosk.url.removed"
+GONE_PATTERNS='recording is not available|video is unavailable|video unavailable|private video|has been removed|has been terminated|no longer available|does not exist'
+NOT_GONE_PATTERNS='not a bot|sign in to confirm|too many requests|HTTP Error 429|try again later|isn.t available|timed out|unable to download|will begin|offline'
+PENDING_DEAD=()   # "url<TAB>reason" of failed loads waiting for the next success
+OK_MARKED=""
 
 # In-memory shuffle state
 SHUFFLE=()
@@ -31,6 +55,10 @@ SHUFFLE_POS=0
 # Stuck-playback detection state
 LAST_TIME_POS=""
 STUCK_COUNT=0
+
+# Load-failure back-off state
+FAIL_COUNT=0
+BACKOFF=$BACKOFF_START
 
 # ─── Helpers ───────────────────────────────────────────────────────────────
 
@@ -54,6 +82,110 @@ mpv_command() {
 mpv_get() {
 	mpv_command '{"command": ["get_property", "'"$1"'"]}' \
 		| grep -oE '"data":[a-zA-Z0-9.-]+' | head -1 | cut -d: -f2
+}
+
+# Like mpv_get, for string properties (media-title, path).
+mpv_get_string() {
+	mpv_command '{"command": ["get_property", "'"$1"'"]}' \
+		| grep -oE '"data":"[^"]*"' | head -1 | cut -d: -f2- | sed 's/^"//; s/"$//'
+}
+
+# ─── Dead-URL bookkeeping ──────────────────────────────────────────────────
+
+url_id() {
+	echo "$1" | grep -oE '(v=|/live/|youtu\.be/)[A-Za-z0-9_-]{11}' | tail -1 | grep -oE '[A-Za-z0-9_-]{11}$'
+}
+
+state_field() {  # state_field <id> <column number>
+	[ -f "$STATE_FILE" ] && awk -F'\t' -v id="$1" -v n="$2" '$1==id{print $n}' "$STATE_FILE"
+}
+
+state_put() {  # state_put <id> <strikes> <day> <title>
+	{
+		[ -f "$STATE_FILE" ] && awk -F'\t' -v id="$1" '$1!=id' "$STATE_FILE"
+		printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"
+	} > "$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
+}
+
+# Why did this URL not load? Prints the reason when it is a "gone" one.
+gone_reason() {
+	local err
+	err=$(timeout 60 yt-dlp --no-warnings --no-playlist --simulate -f "$YTDL_FORMAT" -- "$1" 2>&1 >/dev/null \
+		| grep '^ERROR' | tail -1 | sed -E 's/^ERROR: (\[[a-z]+\] )?[A-Za-z0-9_-]+: //' | tr -d '\t' | cut -c1-120)
+	[ -n "$err" ] || return 1
+	echo "$err" | grep -qiE "$NOT_GONE_PATTERNS" && return 1
+	echo "$err" | grep -qiE "$GONE_PATTERNS" || return 1
+	echo "$err"
+}
+
+# Called when a load left mpv idle. FAIL_COUNT already includes this failure.
+note_failed_load() {
+	local url=$1 reason
+	if [ "$FAIL_COUNT" -ge 3 ]; then
+		# Several failures in a row: YouTube or the network, not the URLs.
+		[ ${#PENDING_DEAD[@]} -gt 0 ] && log_message "Dead-URL check: ${FAIL_COUNT} failures in a row, forgetting ${#PENDING_DEAD[@]} suspect(s)"
+		PENDING_DEAD=()
+		return
+	fi
+	[ -n "$(url_id "$url")" ] || return
+	# Already struck today: no need to ask YouTube again.
+	[ "$(state_field "$(url_id "$url")" 3)" = "$(date +%F)" ] && return
+	if reason=$(gone_reason "$url"); then
+		PENDING_DEAD+=("$url"$'\t'"$reason")
+		log_message "Dead-URL suspect: $url ($reason)"
+	fi
+}
+
+# Move a URL out of the list for good.
+retire_url() {
+	local url=$1 reason=$2 id title new=() i pos=$SHUFFLE_POS
+	id=$(url_id "$url")
+	title=$(state_field "$id" 4)
+	printf '%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$(echo "$url" | tr -d ' ')" "$reason" "${title:-title never seen}" >> "$REMOVED_FILE"
+	grep -vF -- "$id" "$URL_FILE" > "$URL_FILE.tmp" && cat "$URL_FILE.tmp" > "$URL_FILE"
+	rm -f "$URL_FILE.tmp"
+	[ -f "$STATE_FILE" ] && awk -F'\t' -v id="$id" '$1!=id' "$STATE_FILE" > "$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
+	# Drop it from the running shuffle too, so the list change causes no switch.
+	for i in "${!SHUFFLE[@]}"; do
+		if [[ "${SHUFFLE[$i]}" == *"$id"* ]]; then
+			[ "$i" -lt "$SHUFFLE_POS" ] && pos=$((pos - 1))
+		else
+			new+=("${SHUFFLE[$i]}")
+		fi
+	done
+	SHUFFLE=("${new[@]}")
+	SHUFFLE_POS=$pos
+	log_message "RETIRED dead URL after ${DEAD_DAYS} days: $url ($reason) -> $(basename "$REMOVED_FILE")"
+}
+
+# Called once per stream when it is seen playing.
+note_playing() {
+	local id title strikes day entry url reason last
+	[ -n "$OK_MARKED" ] && return
+	id=$(url_id "$CURRENT_URL")
+	# Only if mpv really plays what this script loaded (the updater may load a stream too).
+	[[ -n "$id" && "$(mpv_get_string path)" == *"$id"* ]] || return
+	OK_MARKED=1
+	title=$(mpv_get_string media-title | tr -d '\t' | cut -c1-80)
+	strikes=$(state_field "$id" 2)
+	[ "${strikes:-0}" -gt 0 ] && log_message "Dead-URL check: $CURRENT_URL plays again, ${strikes} strike(s) forgiven"
+	state_put "$id" 0 "" "${title:-$(state_field "$id" 4)}"
+	# A stream plays, so the failures just before it were about those URLs.
+	day=$(date +%F)
+	for entry in "${PENDING_DEAD[@]}"; do
+		url=${entry%%$'\t'*}; reason=${entry#*$'\t'}
+		id=$(url_id "$url")
+		last=$(state_field "$id" 3)
+		[ "$last" = "$day" ] && continue
+		strikes=$(( $(state_field "$id" 2 | grep -E '^[0-9]+$' || echo 0) + 1 ))
+		if [ "$strikes" -ge "$DEAD_DAYS" ]; then
+			retire_url "$url" "$reason"
+		else
+			state_put "$id" "$strikes" "$day" "$(state_field "$id" 4)"
+			log_message "Dead-URL strike ${strikes}/${DEAD_DAYS}: $url ($reason)"
+		fi
+	done
+	PENDING_DEAD=()
 }
 
 read_rotation_interval() {
@@ -107,6 +239,27 @@ rotate_to_next() {
 	ELAPSED=0
 	LAST_TIME_POS=""
 	STUCK_COUNT=0
+	OK_MARKED=""
+}
+
+# Wait out a back-off pause, but stop waiting as soon as the URL list changes.
+backoff_wait() {
+	local waited=0
+	log_message "Nothing loaded in ${FAIL_COUNT} tries, backing off ${BACKOFF}s"
+	while [ "$waited" -lt "$BACKOFF" ]; do
+		kill -0 $MPV_PID 2>/dev/null || return
+		if playlist_changed; then
+			log_message "URL list changed during back-off, resuming"
+			BACKOFF=$BACKOFF_START
+			FAIL_COUNT=0
+			return
+		fi
+		sleep 5
+		waited=$((waited + 5))
+	done
+	BACKOFF=$((BACKOFF * 2))
+	[ "$BACKOFF" -gt "$BACKOFF_MAX" ] && BACKOFF=$BACKOFF_MAX
+	FAIL_COUNT=0
 }
 
 # ─── Highlight monitor (background) ────────────────────────────────────────
@@ -175,13 +328,17 @@ trap cleanup SIGINT SIGTERM EXIT
 # ─── Startup ───────────────────────────────────────────────────────────────
 
 echo "Starting mpv in kiosk mode with IPC..."
-mpv --idle \
+# norandrprobe.so: stop Mesa (Raspberry Pi patch, 24.2.8 rpt1+) from making Xorg
+# re-probe the TV's EDID on every frame, which stalls ~55 ms/frame and grows
+# ~/.local/share/xorg/Xorg.0.log by ~4 GB/day.  See norandrprobe.c.
+LD_PRELOAD=/home/realo/norandrprobe.so mpv --idle \
 	--force-window \
 	--fullscreen \
 	--no-osd-bar \
 	--osd-level=0 \
 	--no-border \
-	--ytdl-format=best \
+	--ytdl-format="$YTDL_FORMAT" \
+	--no-audio \
 	--input-ipc-server="$MPV_SOCKET" \
 	--hwdec=auto \
 	--really-quiet &
@@ -221,6 +378,9 @@ while true; do
 
 	# mpv went idle (URL failed to load) -> skip
 	if [ "$(mpv_get idle-active)" = "true" ]; then
+		FAIL_COUNT=$((FAIL_COUNT + 1))
+		note_failed_load "$CURRENT_URL"
+		[ "$FAIL_COUNT" -ge "$FAIL_THRESHOLD" ] && backoff_wait
 		rotate_to_next "mpv idle, skipping"
 		sleep 5
 		continue
@@ -259,6 +419,10 @@ while true; do
 		else
 			STUCK_COUNT=0
 			LAST_TIME_POS=$TIME_POS
+			# Something is playing: forget earlier load failures.
+			FAIL_COUNT=0
+			BACKOFF=$BACKOFF_START
+			note_playing
 		fi
 	fi
 

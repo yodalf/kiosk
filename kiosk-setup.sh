@@ -33,7 +33,41 @@ echo ""
 
 echo "Installing required packages..."
 sudo apt-get update -qq
-sudo apt-get install -y unclutter socat mpv yt-dlp xorg xinit tesseract-ocr ffmpeg tcpdump jq
+sudo apt-get install -y unclutter socat mpv xorg xinit tesseract-ocr ffmpeg tcpdump jq \
+    curl unzip gcc libc6-dev python3
+echo ""
+
+# ─── Tools apt does not provide (or provides too old) ──────────────────────
+# YouTube needs a current yt-dlp plus a JavaScript runtime; Debian's yt-dlp is
+# years behind. Both go to /usr/local/bin and are kept current afterwards by
+# kiosk-extras-update (tested before install, reverted when the player fails).
+
+if [ ! -x /usr/local/bin/yt-dlp ]; then
+    echo "Installing yt-dlp (official build) to /usr/local/bin..."
+    curl -fsSL -o /tmp/yt-dlp.new https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
+    sudo install -m 755 /tmp/yt-dlp.new /usr/local/bin/yt-dlp && rm -f /tmp/yt-dlp.new
+fi
+echo "  yt-dlp: $(/usr/local/bin/yt-dlp --version)"
+
+if [ ! -x /usr/local/bin/deno ]; then
+    echo "Installing deno (JavaScript runtime for yt-dlp) to /usr/local/bin..."
+    DENO_ZIP="deno-$(uname -m)-unknown-linux-gnu.zip"
+    curl -fsSL -o "/tmp/$DENO_ZIP" "https://github.com/denoland/deno/releases/latest/download/$DENO_ZIP"
+    unzip -q -o "/tmp/$DENO_ZIP" -d /tmp/deno-new
+    sudo install -m 755 /tmp/deno-new/deno /usr/local/bin/deno && rm -rf /tmp/deno-new "/tmp/$DENO_ZIP"
+fi
+echo "  deno:   $(/usr/local/bin/deno --version | head -1)"
+
+sudo install -m 755 "$SCRIPT_DIR/kiosk-extras-update" /usr/local/sbin/kiosk-extras-update
+echo "  Installed: /usr/local/sbin/kiosk-extras-update"
+
+# LD_PRELOAD shim that kiosk.sh gives to mpv (see norandrprobe.c). Rebuilt only
+# when missing or older than its source.
+if [ ! -f "$USER_HOME/norandrprobe.so" ] || [ "$SCRIPT_DIR/norandrprobe.c" -nt "$USER_HOME/norandrprobe.so" ]; then
+    gcc -O2 -shared -fPIC -o "$USER_HOME/norandrprobe.so" "$SCRIPT_DIR/norandrprobe.c" -ldl
+    cp "$SCRIPT_DIR/norandrprobe.c" "$USER_HOME/norandrprobe.c"
+    echo "  Built: $USER_HOME/norandrprobe.so"
+fi
 echo ""
 
 # ─── Copy Scripts ───────────────────────────────────────────────────────────
@@ -180,6 +214,9 @@ echo "Systemd services:"
 echo "  kiosk.service          (enabled, starts on boot)"
 echo "  kiosk-monitor.service  (installed, not enabled)"
 echo "  wifi-watchdog.timer    (enabled, runs /usr/local/sbin/wifi-watchdog.sh every minute)"
+echo ""
+echo "Also installed: /usr/local/bin/yt-dlp, /usr/local/bin/deno,"
+echo "  /usr/local/sbin/kiosk-extras-update (run it with sudo to update them)"
 echo ""
 echo "Next steps:"
 echo "  1. Reboot to start the kiosk: sudo reboot"

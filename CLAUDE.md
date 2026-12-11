@@ -29,6 +29,8 @@ surface-level changes.
 | `kiosk-monitor.sh` / `restart-kiosk.sh` | Watchdog + restart helpers. |
 | `wifi-watchdog.sh` / `.service` / `.timer` | Wi-Fi link watchdog (every minute, root). Bounces the link after 3 failed checks, reboots after 6. Needs `tcpdump` + `jq`. |
 | `99-vc4.conf` | Xorg config for the Raspberry Pi 5 dual-DRM GPU. |
+| `norandrprobe.c` | Source of the `LD_PRELOAD` shim `kiosk.sh` gives to mpv (stops a per-frame EDID re-probe; see ARCHITECTURE.md platform notes). Built into `~/norandrprobe.so` by setup. |
+| `kiosk-extras-update` | Root tool, installed to `/usr/local/sbin`. Updates `yt-dlp`, `deno` and Pi-hole with tests and revert. See ARCHITECTURE.md section 7. |
 | `*.url` | Playlists. `kiosk.url` is the active one; setup symlinks or copies. |
 | `README.md` | User-facing quick start. |
 | `ARCHITECTURE.md` | High-level overview down to `kiosk.sh` internals. Canonical source for how it works. |
@@ -73,6 +75,22 @@ The same Pi also hosts two things that are not part of this repo but that
 - Live test: replace `~/kiosk.sh` on the Pi and `systemctl restart kiosk.service`,
   then tail `/tmp/kiosk.log` for ~30 s to catch startup, first rotation, and
   highlight monitor output.
+- Never set `--ytdl-format=best`: with current yt-dlp no pre-merged format
+  exists for YouTube live streams and every one fails. Keep `YTDL_FORMAT`.
+- `yt-dlp` and `deno` are the official builds in `/usr/local/bin`, not apt
+  packages. Update them only through `sudo kiosk-extras-update`, which tests
+  the new build against `YTDL_FORMAT` first.
+- Go easy on YouTube when testing: a burst of requests can get the IP address
+  challenged ("Sign in to confirm you're not a bot"), and then nothing loads
+  for a while. To exercise the failure paths use unreachable URLs
+  (`https://invalid.invalid/x`) in `~/kiosk.url`; they never reach YouTube.
+- The dead-URL functions can be unit-tested on the Pi without the player:
+  source the script up to the `trap cleanup` line (minus the `xset`,
+  `unclutter`, `xrandr` lines), point `URL_FILE`, `STATE_FILE`, `REMOVED_FILE`
+  and `LOG_FILE` at a temp folder, and stub `mpv_get_string`.
+- `kiosk.sh` edits `~/kiosk.url` itself when it retires a dead URL (and writes
+  `~/kiosk.url.state` and `~/kiosk.url.removed`). The copy of `kiosk.url` in
+  this repo is a snapshot; fetch the Pi's before overwriting it.
 
 ## Boot behaviour
 
@@ -104,9 +122,10 @@ exits 0 (even on failure), so `on-failure` never fires.
 
 - Must remain idempotent — re-running on an already-set-up Pi must be safe.
 - Must not run as root; it uses `sudo` only for system-level bits.
-- Required packages: `unclutter socat mpv yt-dlp xorg xinit tesseract-ocr ffmpeg tcpdump jq`
+- Required packages: `unclutter socat mpv xorg xinit tesseract-ocr ffmpeg tcpdump jq curl unzip gcc libc6-dev python3`
   (`ffmpeg` is used by `kiosk.sh` to preprocess screenshots before OCR;
-  `tcpdump` and `jq` by `wifi-watchdog.sh`).
+  `tcpdump` and `jq` by `wifi-watchdog.sh`; `gcc` builds the shim; `curl` and
+  `unzip` fetch yt-dlp and deno, which are NOT taken from apt).
 - If changing installed packages, update `apt-get install` and mention in
   ARCHITECTURE.md's platform notes.
 
