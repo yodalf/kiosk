@@ -31,6 +31,7 @@ surface-level changes.
 | `99-vc4.conf` | Xorg config for the Raspberry Pi 5 dual-DRM GPU. |
 | `norandrprobe.c` | Source of the `LD_PRELOAD` shim `kiosk.sh` gives to mpv (stops a per-frame EDID re-probe; see ARCHITECTURE.md platform notes). Built into `~/norandrprobe.so` by setup. |
 | `kiosk-extras-update` | Root tool, installed to `/usr/local/sbin`. Updates `yt-dlp`, `deno` and Pi-hole with tests and revert. See ARCHITECTURE.md section 7. |
+| `kiosk-current-url` / `.service` | Python HTTP service on port 8765, installed to `/usr/local/bin`, run as the kiosk user. Answers any GET with the URL mpv is playing (200) or nothing (503: idle, loading, or mpv gone). Read-only; used by other displays to mirror the kiosk. The unit is a `USERNAME` template. |
 | `*.url` | Playlists. `kiosk.url` is the active one; setup symlinks or copies. |
 | `README.md` | User-facing quick start. |
 | `ARCHITECTURE.md` | High-level overview down to `kiosk.sh` internals. Canonical source for how it works. |

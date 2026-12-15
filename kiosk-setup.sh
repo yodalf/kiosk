@@ -61,6 +61,15 @@ echo "  deno:   $(/usr/local/bin/deno --version | head -1)"
 sudo install -m 755 "$SCRIPT_DIR/kiosk-extras-update" /usr/local/sbin/kiosk-extras-update
 echo "  Installed: /usr/local/sbin/kiosk-extras-update"
 
+# Read-only HTTP service (port 8765) that answers with the URL mpv is playing,
+# so another display can show the same stream. It only reads the mpv socket.
+sudo install -m 755 "$SCRIPT_DIR/kiosk-current-url" /usr/local/bin/kiosk-current-url
+sed "s|USERNAME|$USERNAME|g" "$SCRIPT_DIR/kiosk-current-url.service" \
+    | sudo tee /etc/systemd/system/kiosk-current-url.service > /dev/null
+sudo systemctl daemon-reload
+sudo systemctl enable --now kiosk-current-url.service
+echo "  Installed: /usr/local/bin/kiosk-current-url (kiosk-current-url.service, port 8765)"
+
 # LD_PRELOAD shim that kiosk.sh gives to mpv (see norandrprobe.c). Rebuilt only
 # when missing or older than its source.
 if [ ! -f "$USER_HOME/norandrprobe.so" ] || [ "$SCRIPT_DIR/norandrprobe.c" -nt "$USER_HOME/norandrprobe.so" ]; then

@@ -87,6 +87,7 @@ A few notes on this chain:
 | `99-vc4.conf` | Xorg config for Raspberry Pi 5's dual-DRM GPU. |
 | `norandrprobe.c` | Source of the `LD_PRELOAD` shim given to mpv (see 6, platform notes). |
 | `kiosk-extras-update` | Root tool that keeps `yt-dlp`, `deno` and (if present) Pi-hole current; see 7. |
+| `kiosk-current-url` + `.service` | Small read-only HTTP service (port 8765): answers with the URL mpv is playing, or 503 when nothing plays. Lets another display mirror the kiosk. Reads the mpv IPC socket only; `kiosk.sh` does not know about it. |
 | `*.url` | Playlists. `kiosk.url` is the active one (often a symlink to another). |
 | `~/kiosk.url.state`, `~/kiosk.url.highlights`, `~/kiosk.url.removed` | Written by `kiosk.sh` on the Pi, not in the repo: dead-URL and highlights-only strike counts, and the URLs it retired. |
 

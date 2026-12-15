@@ -28,6 +28,14 @@ sudo kiosk-extras-update            # download, test, install; reverts if the pl
 sudo kiosk-extras-update --check    # report only
 ```
 
+Other displays can show the same stream as the kiosk: a small read-only
+service answers with the URL that is playing right now (status 503 while
+nothing plays).
+
+```bash
+curl http://<kiosk address>:8765/
+```
+
 ## Configure
 
 Edit the playlist:

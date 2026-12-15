@@ -1,0 +1,18 @@
+# Template: kiosk-setup.sh substitutes USERNAME (the kiosk user, who owns the
+# mpv socket) and installs the result in /etc/systemd/system.
+[Unit]
+Description=Announce the stream the kiosk is playing (HTTP, port 8765)
+After=network.target
+
+[Service]
+User=USERNAME
+ExecStart=/usr/local/bin/kiosk-current-url
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# No PrivateTmp: the mpv socket lives in /tmp.
+
+[Install]
+WantedBy=multi-user.target
