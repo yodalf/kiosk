@@ -60,8 +60,12 @@ def current_url():
     if not isinstance(mpv_get("time-pos"), (int, float)):
         return None
     path = mpv_get("path")
-    if isinstance(path, str) and path.startswith(("http://", "https://")):
-        return path
+    # A playlist line with trailing blanks reaches mpv as written; followers
+    # expect a bare URL.
+    if isinstance(path, str):
+        path = path.strip()
+        if path.startswith(("http://", "https://")) and not any(c.isspace() for c in path):
+            return path
     return None
 
 
