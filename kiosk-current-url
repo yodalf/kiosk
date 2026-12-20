@@ -13,19 +13,52 @@ player script does not know it exists. "Playing" means mpv is not idle and
 has a playback position, so a URL that is only being tried (a load that may
 fail, a back-off spell) is not announced and followers keep what they have.
 
+GET /resolve?url=<YouTube URL>&format=<yt-dlp format> looks a stream up for
+another display and answers with its media address (what `yt-dlp -g` prints):
+
+    200  https://manifest.googlevideo.com/...    resolved
+    400  reason                                  not a YouTube URL / bad format
+    502  yt-dlp's last error line                YouTube refused or it is gone
+
+Why: since 2026-12-18 YouTube answers "Sign in to confirm you're not a bot"
+to clients whose TLS handshake is slow, whatever their address. The sabresd
+board (Cortex-A9, 0.26 s per handshake) is refused every time; this Pi is
+not, and the address it gets is valid for the whole home IP, so the board
+plays it. One yt-dlp runs at a time, and answers (failures too) are kept for
+two minutes, so a display that keeps asking costs YouTube one request per
+stream every two minutes at most. Nothing but yt-dlp is ever run, without a
+shell, on a URL and a format that match the patterns below.
+
 Installed as /usr/local/bin/kiosk-current-url, run by
 kiosk-current-url.service as the kiosk user (the socket is private to it).
-Used by the sabresd board's yt-kiosk-follow service.
+Used by the sabresd board's yt-kiosk-follow and yt-kiosk services.
 """
 
 import json
 import os
+import re
 import socket
+import subprocess
 import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 MPV_SOCKET = os.environ.get("MPV_SOCKET", "/tmp/mpvsocket")
 PORT = int(os.environ.get("KIOSK_CURRENT_URL_PORT", "8765"))
+
+YT_DLP = os.environ.get("YT_DLP", "/usr/local/bin/yt-dlp")
+RESOLVE_TIMEOUT = 90      # seconds one yt-dlp may take
+RESOLVE_KEEP = 120        # seconds an answer is repeated without asking again
+RESOLVE_URL = re.compile(
+    r"^https://(?:(?:www\.|m\.)?youtube\.com/(?:watch\?v=|live/)|youtu\.be/)"
+    r"[A-Za-z0-9_-]{11}(?:[?&][A-Za-z0-9_=&%.-]*)?$")
+RESOLVE_FORMAT = re.compile(r"^[A-Za-z0-9_\[\]<>=^*.+/,:!$~?-]{1,300}$")
+DEFAULT_FORMAT = "bestvideo[height<=1080][vcodec^=avc1]"
+
+_resolve_lock = threading.Lock()
+_resolve_cache = {}       # (url, format) -> (time, status, text)
 
 
 def mpv_get(prop):
@@ -69,11 +102,55 @@ def current_url():
     return None
 
 
+def resolve(url, fmt):
+    """(status, text) for /resolve: the media address, or why there is none."""
+    if not RESOLVE_URL.match(url):
+        return 400, "not a YouTube watch or live URL"
+    if not RESOLVE_FORMAT.match(fmt):
+        return 400, "format has characters that are not allowed"
+    key = (url, fmt)
+    with _resolve_lock:  # one look-up at a time; the others wait for theirs
+        now = time.monotonic()
+        for k in [k for k, v in _resolve_cache.items() if now - v[0] > RESOLVE_KEEP]:
+            del _resolve_cache[k]
+        if key in _resolve_cache:
+            return _resolve_cache[key][1:]
+        try:
+            run = subprocess.run(
+                [YT_DLP, "--ignore-config", "--no-cache-dir", "--no-warnings",
+                 "--no-playlist", "-g", "--format=" + fmt, "--", url],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=RESOLVE_TIMEOUT)
+            lines = [l.strip() for l in run.stdout.splitlines() if l.strip()]
+            if run.returncode == 0 and lines and lines[-1].startswith("https://"):
+                answer = (200, lines[-1])
+            else:
+                err = [l.strip() for l in run.stderr.splitlines() if l.strip()]
+                answer = (502, (err[-1] if err else "yt-dlp gave no address")[:400])
+        except subprocess.TimeoutExpired:
+            answer = (502, f"yt-dlp did not answer in {RESOLVE_TIMEOUT} s")
+        except OSError as e:
+            answer = (502, f"cannot run {YT_DLP}: {e}")
+        _resolve_cache[key] = (time.monotonic(),) + answer
+        print(f"resolve {answer[0]} {url} [{fmt}]"
+              + ("" if answer[0] == 200 else f": {answer[1][:160]}"),
+              file=sys.stderr, flush=True)
+        return answer
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        url = current_url()
-        body = (url + "\n").encode() if url else b""
-        self.send_response(200 if url else 503)
+        parts = urlsplit(self.path)
+        if parts.path == "/resolve":
+            query = parse_qs(parts.query)
+            status, text = resolve(query.get("url", [""])[0].strip(),
+                                   query.get("format", [DEFAULT_FORMAT])[0].strip())
+            body = (text + "\n").encode()
+            self.send_response(status)
+        else:
+            url = current_url()
+            body = (url + "\n").encode() if url else b""
+            self.send_response(200 if url else 503)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
