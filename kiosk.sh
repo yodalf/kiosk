@@ -360,7 +360,9 @@ highlight_monitor() {
 
 		ffmpeg -y -i "$HIGHLIGHT_SCREENSHOT" -vf "scale=iw*4:ih*4,format=gray,lutyuv=y=if(gt(val\,180)\,255\,0)" "$proc" 2>/dev/null
 		local ocr matched
-		ocr=$(tesseract "$proc" stdout --psm 11 2>/dev/null)
+		# A time limit: on 2026-12-21 one image kept tesseract at 100% CPU
+		# for 26 minutes and heated the Pi. A killed run reads as no match.
+		ocr=$(timeout -k 5 60 tesseract "$proc" stdout --psm 11 2>/dev/null)
 		rm -f "$proc" "$HIGHLIGHT_SCREENSHOT"
 		matched=$(echo "$ocr" | grep -oiE "$SKIP_PATTERNS" | head -1)
 		log_message "OCR attempt=$attempt age=${age}s matched=${matched:-none}"
