@@ -30,6 +30,12 @@ STUCK_THRESHOLD=8  # consecutive frozen time-pos reads before rotating (~16s at 
 FAIL_THRESHOLD=5
 BACKOFF_START=120
 BACKOFF_MAX=900
+# YouTube's "not a bot" spells come almost only in the early morning, so change
+# streams less often then: from SLOW_FROM up to (not including) SLOW_TO, local
+# hours, a stream stays at least SLOW_MINUTES. Set both hours equal to disable.
+SLOW_FROM=3
+SLOW_TO=6
+SLOW_MINUTES=30
 # 1080p H.264 video only (no audio wanted). Current yt-dlp offers live streams
 # as separate video and audio; the pre-merged "best" no longer exists there, so
 # plain "best" fails. Falls back to a pre-merged stream if there is no split one.
@@ -116,11 +122,13 @@ state_put() {  # state_put <id> <strikes> <day> <title>
 	} > "$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
 }
 
-# Why did this URL not load? Prints the reason when it is a "gone" one.
+# Why did this URL not load? Logs yt-dlp's answer, whatever it is, and prints
+# the reason when it is a "gone" one.
 gone_reason() {
 	local err
 	err=$(timeout 60 yt-dlp --no-warnings --no-playlist --simulate -f "$YTDL_FORMAT" -- "$1" 2>&1 >/dev/null \
 		| grep '^ERROR' | tail -1 | sed -E 's/^ERROR: (\[[a-z]+\] )?[A-Za-z0-9_-]+: //' | tr -d '\t' | cut -c1-120)
+	log_message "Load failed: $1 (${err:-no error from yt-dlp: it resolves now, or took over 60s})"
 	[ -n "$err" ] || return 1
 	echo "$err" | grep -qiE "$NOT_GONE_PATTERNS" && return 1
 	echo "$err" | grep -qiE "$GONE_PATTERNS" || return 1
@@ -239,6 +247,18 @@ note_playing() {
 		fi
 	done
 	PENDING_DEAD=()
+}
+
+# Seconds a stream stays up at the given hour (default: now).
+rotation_seconds() {
+	local hour=$1 slow=$((SLOW_MINUTES * 60))
+	[ -n "$hour" ] || printf -v hour '%(%H)T' -1
+	hour=$((10#$hour))
+	if [ "$hour" -ge "$SLOW_FROM" ] && [ "$hour" -lt "$SLOW_TO" ] && [ "$slow" -gt "$ROTATION_INTERVAL" ]; then
+		echo "$slow"
+	else
+		echo "$ROTATION_INTERVAL"
+	fi
 }
 
 read_rotation_interval() {
@@ -494,7 +514,7 @@ while true; do
 	fi
 
 	# Timer-based rotation (only if multiple URLs)
-	if [ ${#SHUFFLE[@]} -gt 1 ] && [ "$ELAPSED" -ge "$ROTATION_INTERVAL" ]; then
+	if [ ${#SHUFFLE[@]} -gt 1 ] && [ "$ELAPSED" -ge "$(rotation_seconds)" ]; then
 		note_clean_showing "$CURRENT_URL"
 		rotate_to_next "Timer rotation"
 	fi
